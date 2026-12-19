@@ -126,8 +126,12 @@ in
       serviceConfig = {
         Label = label;
         ProgramArguments = [ "${appInstallPath}/Contents/MacOS/screentime-backup" ];
+        # Changes with the app, so the plist changes too and the switch reloads the
+        # agent; that makes macOS re-register the new signature before the next
+        # launch instead of killing it with a Launch Constraint Violation.
         EnvironmentVariables =
-          lib.optionalAttrs (cfg.dirSuffix != "") { STB_DIR_SUFFIX = cfg.dirSuffix; }
+          { APP_BUNDLE_SOURCE = "${appBundle}"; }
+          // lib.optionalAttrs (cfg.dirSuffix != "") { STB_DIR_SUFFIX = cfg.dirSuffix; }
           // lib.optionalAttrs (cfg.postRun != "") { STB_POST_RUN = cfg.postRun; }
           // lib.optionalAttrs (cfg.skipDumpFlag != "") { STB_SKIP_DUMP_FLAG = cfg.skipDumpFlag; };
         # Wall-clock anchored; a slot missed while asleep/off fires once on wake.
