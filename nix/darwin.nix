@@ -38,6 +38,7 @@ let
   '';
 in
 {
+  imports = [ ./manual-steps.nix ];
   options.services.screentime-backup = {
     enable = lib.mkEnableOption "the weekly Screen Time backup agent";
 
