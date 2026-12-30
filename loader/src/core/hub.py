@@ -23,6 +23,7 @@ class Hub:
             response = self.http.request(method, path, **kwargs)
             if response.status_code not in {429, 500, 502, 503, 504} or attempt == 5:
                 break
+            print(f"{path} answered {response.status_code}, trying again", flush=True)
             time.sleep(2**attempt)
         response.raise_for_status()
         return response
@@ -46,7 +47,7 @@ class Hub:
         wanted = [{"column": since[0], "op": "gte", "value": since[1]}] if since else []
         if wanted:
             body["filter"] = wanted[0]
-        out, resumes = {}, 0
+        out, resumes, start = {}, 0, time.monotonic()
         while True:
             try:
                 page = self._send("POST", "/v1/rows/query", json=body).json()
@@ -56,6 +57,7 @@ class Hub:
                 if error.response.status_code != 409 or resumes == 20:
                     raise
                 resumes += 1
+                print(f"{table}: read cancelled after {len(out)} rows, going on", flush=True)
                 body.pop("cursor", None)
                 if out:
                     last = {"column": "id", "op": "gte", "value": next(reversed(out))}
@@ -64,6 +66,9 @@ class Hub:
                 continue
             out |= {r["id"]: r for r in page["rows"]}
             if not page.get("next_cursor"):
+                print(
+                    f"{table}: read {len(out)} rows in {time.monotonic() - start:.0f} s", flush=True
+                )
                 return list(out.values())
             body["cursor"] = page["next_cursor"]
 

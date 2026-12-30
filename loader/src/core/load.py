@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
@@ -130,7 +131,9 @@ def run(hub: Hub, prefix: str, days: int | None = 21, today: date | None = None)
         files = [f for f in files if f[0][:10] >= since]
     if not files:
         raise RuntimeError("no snapshot to load")
+    start = time.monotonic()
     found = collect(hub, files)
+    print(f"parsed {len(files)} files in {time.monotonic() - start:.0f} s", flush=True)
     usage, sessions = rows.usage(found, zone), rows.session_rows(found)
     if not usage:
         raise RuntimeError("the snapshots hold no usage")
