@@ -1,18 +1,18 @@
 #!/bin/zsh
 # Weekly snapshot of macOS Screen Time / knowledgeC.db.
-# Triggered by ~/Library/LaunchAgents/com.alexmiller.screentime-backup.plist
-# Requires Full Disk Access for the executing process (zsh and/or sqlite3).
+# Triggered by the com.alexmiller.screentime-backup LaunchAgent.
+# Requires Full Disk Access for the executing code identity.
 
 set -euo pipefail
 
-BACKUP_DIR="$HOME/Documents/screen-time-backups"
+BACKUP_DIR="${STB_BACKUP_DIR:-$HOME/Library/Application Support/screentime-backup/snapshots}"
 SOURCE_DB="$HOME/Library/Application Support/Knowledge/knowledgeC.db"
 LOG_FILE="$HOME/Library/Logs/screentime-backup.log"
 DATE="$(/bin/date +%Y-%m-%d)"
 TS="$(/bin/date '+%Y-%m-%d %H:%M:%S')"
 # One folder per run, named by date; filenames drop the (now-redundant) date.
-# STB_DIR_SUFFIX (e.g. "-macbook") keeps multiple machines writing into the
-# same iCloud-synced BACKUP_DIR from colliding on a same-day run.
+# STB_DIR_SUFFIX (e.g. "-macbook") says which Mac a folder came from when several
+# upload to the same archive.
 RUN_DIR="$BACKUP_DIR/${DATE}${STB_DIR_SUFFIX:-}"
 DEST="$RUN_DIR/knowledgeC.db"
 
@@ -20,34 +20,29 @@ mkdir -p "$RUN_DIR" "$(/usr/bin/dirname "$LOG_FILE")"
 
 log() { print -r -- "[$(/bin/date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE"; }
 
-# Optional hook (STB_POST_RUN): a command to run once the snapshot is written,
-# under this process's Full Disk Access - e.g. a job that parses the new
-# snapshot and pushes derived data somewhere.
-post_run() {
-  [[ -n "${STB_POST_RUN:-}" ]] || return 0
-  log "post-run: $STB_POST_RUN"
-  if /bin/sh -c "$STB_POST_RUN" >> "$LOG_FILE" 2>&1; then
-    log "post-run OK"
-  else
-    log "ERROR: post-run failed (rc=$?)"
+# Every part that fails says so here; the run then exits 1 without a heartbeat.
+failed=0
+fail() { log "ERROR: $*"; failed=1; }
+
+ping_heartbeat() {
+  local url status_code
+  if ! url="$("$STB_HEALTHCHECK_URL_COMMAND" 2>/dev/null)" ||
+    [[ ! "$url" =~ '^https://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9_/-]+$' ]]; then
+    log "heartbeat URL unavailable"
+    return 0
+  fi
+  if ! status_code="$(print -r -- "url = \"$url\"" | /usr/bin/curl --disable --silent \
+      --proto '=https' --request POST --max-time 5 --output /dev/null \
+      --write-out '%{http_code}' --config - 2>/dev/null)" ||
+    [[ "$status_code" != 2[0-9][0-9] ]]; then
+    log "heartbeat ping failed"
   fi
 }
 
 log "=== run start ==="
 
-# STB_SKIP_DUMP_FLAG names a file whose presence means "run only the post-run
-# hook, take no new snapshot" - how a caller borrows this process's Full Disk
-# Access without waiting for a dump. Consumed (deleted) on use.
-if [[ -n "${STB_SKIP_DUMP_FLAG:-}" && -e "$STB_SKIP_DUMP_FLAG" ]]; then
-  /bin/rm -f "$STB_SKIP_DUMP_FLAG"
-  log "skip-dump flag present: post-run only"
-  post_run
-  log "=== run end ==="
-  exit 0
-fi
-
 if [[ ! -r "$SOURCE_DB" ]]; then
-  log "ERROR: cannot read $SOURCE_DB — grant Full Disk Access to /bin/zsh and/or this script in System Settings → Privacy & Security."
+  log "ERROR: cannot read $SOURCE_DB — grant Full Disk Access to the app bundle (see README)."
   exit 1
 fi
 
@@ -90,7 +85,7 @@ for VARIANT in Local Cloud; do
     SIZE=$(/usr/bin/du -h "${DST}.gz" | /usr/bin/awk '{print $1}')
     log "backup OK: ${DST}.gz (${SIZE})"
   else
-    log "ERROR: sqlite3 .backup failed for RMAdminStore-${VARIANT}"
+    fail "sqlite3 .backup failed for RMAdminStore-${VARIANT}"
   fi
 done
 
@@ -106,7 +101,7 @@ if [[ -d "$DA_DIR" ]]; then
     SIZE=$(/usr/bin/du -h "$DA_OUT" | /usr/bin/awk '{print $1}')
     log "backup OK: $DA_OUT ($SIZE)"
   else
-    log "ERROR: tar failed for device activity"
+    fail "tar failed for device activity"
   fi
 else
   log "WARN: DeviceActivity dir not found at $DA_DIR, skipping"
@@ -141,12 +136,25 @@ if (( ${#EXISTING_STREAMS[@]} > 0 )); then
     SIZE=$(/usr/bin/du -h "$BIOME_OUT" | /usr/bin/awk '{print $1}')
     log "backup OK: $BIOME_OUT ($SIZE, ${#EXISTING_STREAMS[@]} streams)"
   else
-    log "ERROR: tar failed for biome streams"
+    fail "tar failed for biome streams"
   fi
 else
   log "WARN: none of the curated biome streams exist, skipping"
 fi
 
-post_run
+# Optional hook (STB_POST_RUN): a command run once the snapshot is written, with
+# STB_BACKUP_DIR set - e.g. one that uploads the files and removes the local copies.
+if [[ -n "${STB_POST_RUN:-}" ]]; then
+  if STB_BACKUP_DIR="$BACKUP_DIR" /bin/sh -c "$STB_POST_RUN" >> "$LOG_FILE" 2>&1; then
+    log "post-run OK"
+  else
+    fail "post-run failed (rc=$?)"
+  fi
+fi
+
+if [[ -n "${STB_HEALTHCHECK_URL_COMMAND:-}" && "$failed" == 0 ]]; then
+  ping_heartbeat
+fi
 
 log "=== run end ==="
+exit "$failed"

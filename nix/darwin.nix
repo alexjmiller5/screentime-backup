@@ -1,12 +1,11 @@
 # nix-darwin module: the Screen Time backup as a launchd user agent.
 #
-# Same shape as `just install`, but declarative: the .app bundle (whose main
-# executable IS screentime-backup.sh) is built in the store and installed to a
-# stable path at activation. TCC keys Full Disk Access on code identity, so
-# activation also maintains a stable self-signed cert (created once, idempotent)
-# and re-signs the app with it every rebuild — ONE manual FDA grant
-# (System Settings → Privacy & Security → Full Disk Access → the .app) survives
-# every update. The FDA grant itself is the only manual step (TCC is GUI-only).
+# The .app bundle (whose main executable IS screentime-backup.sh) is built in the
+# store and installed to a stable path at activation. TCC keys Full Disk Access
+# on code identity, so activation also maintains a stable self-signed cert
+# (created once, idempotent) and re-signs the app with it every rebuild: ONE
+# manual FDA grant (System Settings > Privacy & Security > Full Disk Access >
+# the .app) survives every update. The FDA grant is the only manual step.
 { config, lib, pkgs, ... }:
 
 let
@@ -16,11 +15,13 @@ let
   appInstallPath = "/Applications/ScreenTimeBackup.app";
 
   script = pkgs.writeScript "screentime-backup.sh" (builtins.readFile ../screentime-backup.sh);
+  heartbeatSupplier = pkgs.writeShellScript "screentime-backup-heartbeat-url" ''
+    exec ${pkgs.coreutils}/bin/timeout --kill-after=1 5 ${lib.escapeShellArgs cfg.healthcheckUrlCommand}
+  '';
 
   # TCC evaluates the grant's designated requirement against the PROCESS's main
   # executable. A shebang script as CFBundleExecutable runs as /bin/zsh, which
-  # fails that check — grant recorded, access still denied (hit on the mini;
-  # `just install` on a MacBook tolerates it, macOS 26 does not). So the bundle
+  # fails that check — grant recorded, access still denied. So the bundle
   # executable is a tiny signed Mach-O that execs the store script; FDA
   # inherits across the exec (same mechanism as notion-finance-sync).
   appBundle = pkgs.runCommandCC "screentime-backup-app" { } ''
@@ -66,26 +67,27 @@ in
       description = "Minute the backup fires.";
     };
 
+    backupDir = lib.mkOption {
+      type = lib.types.str;
+      default = "/Users/${cfg.user}/Library/Application Support/screentime-backup/snapshots";
+      defaultText = lib.literalExpression ''"/Users/''${user}/Library/Application Support/screentime-backup/snapshots"'';
+      description = "Folder that receives one dated folder per run.";
+    };
+
     postRun = lib.mkOption {
       type = lib.types.str;
       default = "";
-      example = "/run/current-system/sw/bin/screentime-ingest sync";
       description = ''
-        Shell command run after each successful snapshot, inside the backup
-        process (so it inherits the app's Full Disk Access). Output goes to
-        the backup log. Empty = no hook.
+        Shell command run after each snapshot, with STB_BACKUP_DIR set, e.g. to
+        upload the files and remove the local copies. A failure fails the run
+        and withholds the heartbeat.
       '';
     };
 
-    skipDumpFlag = lib.mkOption {
-      type = lib.types.str;
-      default = "";
-      example = "/Users/alex/Library/Application Support/screentime-ingest/skip-dump";
-      description = ''
-        Path of a flag file: when it exists at run start, the agent takes no
-        snapshot and only runs postRun (the flag is consumed). Lets another
-        job reuse this app's Full Disk Access on demand. Empty = disabled.
-      '';
+    healthcheckUrlCommand = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Optional argv returning this backup's private heartbeat URL. Keep the URL out of argv and out of the Nix store.";
     };
 
     dirSuffix = lib.mkOption {
@@ -94,8 +96,8 @@ in
       example = "-macbook";
       description = ''
         Suffix appended to each run's date-named folder. Set a distinct value
-        per machine when several Macs back up into the same (iCloud-synced)
-        folder, so same-day runs don't collide.
+        per machine when several Macs upload to the same archive, so same-day
+        runs don't collide.
       '';
     };
   };
@@ -130,10 +132,12 @@ in
         # agent; that makes macOS re-register the new signature before the next
         # launch instead of killing it with a Launch Constraint Violation.
         EnvironmentVariables =
-          { APP_BUNDLE_SOURCE = "${appBundle}"; }
+          { APP_BUNDLE_SOURCE = "${appBundle}"; STB_BACKUP_DIR = cfg.backupDir; }
           // lib.optionalAttrs (cfg.dirSuffix != "") { STB_DIR_SUFFIX = cfg.dirSuffix; }
           // lib.optionalAttrs (cfg.postRun != "") { STB_POST_RUN = cfg.postRun; }
-          // lib.optionalAttrs (cfg.skipDumpFlag != "") { STB_SKIP_DUMP_FLAG = cfg.skipDumpFlag; };
+          // lib.optionalAttrs (cfg.healthcheckUrlCommand != [ ]) {
+            STB_HEALTHCHECK_URL_COMMAND = toString heartbeatSupplier;
+          };
         # Wall-clock anchored; a slot missed while asleep/off fires once on wake.
         StartCalendarInterval = [ { Weekday = cfg.weekday; Hour = cfg.hour; Minute = cfg.minute; } ];
         RunAtLoad = false;

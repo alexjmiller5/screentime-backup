@@ -1,6 +1,7 @@
 # screentime-backup
 
-Weekly local snapshots of macOS Screen Time data, run by a `launchd` LaunchAgent.
+Weekly snapshots of macOS Screen Time data, run by a `launchd` LaunchAgent, and a
+loader that turns them into tables a chart can read.
 
 Captures, every Sunday at 05:00:
 
@@ -20,77 +21,33 @@ Captures, every Sunday at 05:00:
 > (verified on 26.3: even FDA processes get EPERM on the store directory;
 > 26.1 still allows it). knowledgeC and the Biome streams remain readable.
 
-Backups land in a dated folder per run — `~/Documents/screen-time-backups/<YYYY-MM-DD>/`
-(e.g. `2026-06-27/knowledgeC.db.gz`, `rmadmin-local.db.gz`, `rmadmin-cloud.db.gz`,
-`device-activity.tar.gz`, `biome-streams.tar.gz`). The run log is `~/Library/Logs/screentime-backup.log`.
+Each run lands in `~/Library/Application Support/screentime-backup/snapshots/<YYYY-MM-DD>/`
+(`backupDir`, env `STB_BACKUP_DIR`; `dirSuffix` is added to the folder name, so several
+Macs can share one archive): `knowledgeC.db.gz`, `rmadmin-local.db.gz`,
+`rmadmin-cloud.db.gz`, `device-activity.tar.gz`, `biome-streams.tar.gz`.
+
+`postRun` (env `STB_POST_RUN`) runs a command after each snapshot with
+`STB_BACKUP_DIR` set, e.g. to upload the files and remove the local copies. Any
+failed part fails the run and withholds the heartbeat.
+
+The run log is `~/Library/Logs/screentime-backup.log`.
 
 ## Layout
 
 ```
 screentime-backup/
-├── screentime-backup.sh                      # the backup logic (source of truth)
-├── com.alexmiller.screentime-backup.plist    # LaunchAgent definition
-├── bundle/Info.plist                         # template for the .app bundle
-├── justfile                                  # install / run / status / logs / uninstall
+├── screentime-backup.sh    # the backup logic (source of truth)
+├── bundle/Info.plist       # template for the .app bundle
+├── nix/darwin.nix          # nix-darwin module (the installer)
+├── flake.nix               # exposes darwinModules.default
+├── loader/                 # snapshots to soma tables, on Modal
+├── justfile                # run / status / logs
 └── README.md
 ```
 
-`just install` assembles a self-contained app at
-`~/Applications/ScreenTimeBackup.app`, whose **main executable is the backup
-script itself** (`Contents/MacOS/screentime-backup`, copied from
-`screentime-backup.sh`). The LaunchAgent runs that bundle.
+## Install (nix-darwin)
 
-## Why an .app bundle (and why signed)
-
-The script reads TCC-protected data (`knowledgeC.db`, the ScreenTimeAgent
-stores, Biome streams), which requires **Full Disk Access**. macOS grants Full
-Disk Access to a *code identity*, not to a loose `.sh` file — so the logic is
-wrapped in a signed `.app` whose identity holds the grant.
-
-The bundle is signed with an **Apple Development certificate**. Because TCC
-matches the grant by the signing certificate rather than the content hash,
-re-signing an edited script with the same cert **keeps Full Disk Access** — you
-can change the logic and reinstall without re-granting.
-
-## Usage
-
-```sh
-just install     # build + sign the app, install & load the LaunchAgent
-just run         # trigger a backup now (via launchd, so it has Full Disk Access)
-just status      # load state, schedule, and the last run from the log
-just logs        # follow the log
-just uninstall   # remove the LaunchAgent and the app (backups/log kept)
-```
-
-Editing workflow: change `screentime-backup.sh`, then `just install` to ship it
-into the bundle and reload the agent.
-
-## Manual step: grant Full Disk Access (once)
-
-Full Disk Access cannot be granted programmatically (Apple blocks it). After the
-**first** `just install` — and again only if the signing certificate is rotated
-(roughly yearly) — grant it once:
-
-1. Open **System Settings → Privacy & Security → Full Disk Access**.
-2. Click **+**, navigate to `~/Applications/ScreenTimeBackup.app`, add it, and
-   ensure its toggle is **on**. If an older entry for the app is present, remove
-   it first so the new identity is the one that's authorized.
-3. Verify: `just run && just logs` — a healthy run logs `backup OK` lines and
-   `=== run end ===` with no `cannot read` error.
-
-## Schedule
-
-`StartCalendarInterval` — every **Sunday at 05:00**. Unlike a rolling
-`StartInterval`, a slot missed while the Mac is asleep/off fires once on the next
-wake instead of silently drifting a full week out. To change the cadence, edit
-`com.alexmiller.screentime-backup.plist` and re-run `just install`.
-
-## Declarative install (nix-darwin)
-
-The repo is also a flake exposing `darwinModules.default` — the same .app +
-LaunchAgent, but built by `darwin-rebuild switch` instead of `just install`.
-This is how it runs on the mac mini (consumed by
-[nix-config](https://github.com/alexjmiller5/nix-config) as a flake input):
+The repo is a flake exposing `darwinModules.default`:
 
 ```nix
 # flake input
@@ -99,23 +56,55 @@ screentime-backup.url = "github:alexjmiller5/screentime-backup";
 # module config
 services.screentime-backup = {
   enable = true;
-  user = "alexmiller";
+  user = "<login user>";
   # weekday = 0; hour = 5; minute = 0;   # defaults: Sunday 05:00
-  # postRun = "<command>";  # runs after each snapshot, with the app's FDA
+  # postRun = "<command>";
+  # healthcheckUrlCommand = [ "<program>" "<argument>" ];  # prints the heartbeat URL
 };
 ```
 
-`postRun` (env `STB_POST_RUN` for the `just install` path) runs a command once
-the snapshot is written - e.g. an ingest job that parses it and pushes derived
-data to a dashboard. It inherits the backup process's Full Disk Access.
-`skipDumpFlag` (env `STB_SKIP_DUMP_FLAG`) names a file: if it exists when the
-agent starts, no snapshot is taken and only `postRun` runs (the file is
-deleted) - a caller `touch`es it and kickstarts the agent to run the hook
-under this app's Full Disk Access without a fresh dump.
+Activation builds an `.app` whose main executable is the backup script, installs
+it at `/Applications/ScreenTimeBackup.app`, and signs it with a stable self-signed
+cert it creates once in the System keychain. macOS grants Full Disk Access to a
+code identity, and the cert keeps that identity stable, so the one manual grant
+below survives every rebuild.
 
-Activation creates a stable self-signed signing cert once (no Apple Development
-cert needed on a headless box), installs `/Applications/ScreenTimeBackup.app`,
-and re-signs it with that same cert every rebuild — so the one-time FDA grant
-(same steps as above, but on `/Applications/...`) persists across updates.
-Trigger/verify: `launchctl kickstart -k gui/$(id -u)/com.alexmiller.screentime-backup`,
-then check `~/Library/Logs/screentime-backup.log`.
+## Manual step: grant Full Disk Access (once)
+
+1. Open **System Settings → Privacy & Security → Full Disk Access**.
+2. Click **+**, add `/Applications/ScreenTimeBackup.app`, toggle it **on**.
+3. Verify: `just run && just logs`. A healthy run logs `backup OK` lines and no
+   `cannot read` error.
+
+## Schedule
+
+Every **Sunday at 05:00** by default. A slot missed while the Mac is asleep or off
+fires once on the next wake. Change it with the module's `weekday`, `hour` and
+`minute` options.
+
+## Loader
+
+`loader/` turns the archived snapshots into three soma tables:
+
+- `screen_time`: minutes per app or website, device and hour. Apple's hourly
+  summaries are the truth; daily summaries only add what their hours lack, and a
+  day Apple stored once per time zone counts once. Rows from other records of the
+  same time are kept with `counted_minutes` 0, and a
+  browser's `counted_minutes` leave out the websites listed beside it.
+- `screen_time_sessions`: each stretch of one app in focus, with its start and end.
+- `screen_time_devices`: the devices, with a name you can edit.
+
+It runs on Modal and has no schedule. `loader/app.py` is one endpoint: a `POST` with
+`Authorization: Bearer <TRIGGER_TOKEN>` loads the snapshots of the last 21 days and
+answers with the counts, or fails. Call it from `postRun` after the upload, so a
+failed load fails the backup run and its heartbeat goes missing. The next load makes
+up for a missed one. Reruns write only rows that changed. For older snapshots, call
+`core.load.run(hub, prefix, days=None)` once.
+
+Settings come from the environment: `SOMA_HUB_URL`, `SOMA_HUB_TOKEN` (reads the
+snapshot prefix; reads and writes the three tables), `TRIGGER_TOKEN`, and optionally
+`ARCHIVE_PREFIX`. Pushing to main deploys.
+
+```bash
+cd loader && uv run pytest && uv run ruff check .
+```
