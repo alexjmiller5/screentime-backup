@@ -43,23 +43,28 @@ class Hub:
     def rows(self, table: str, columns: list[str], since: tuple[str, str] | None = None) -> list:
         """Every row, or the rows whose column is at least a value: ("date", "2026-01-01")."""
         body = {"table": table, "columns": columns, "limit": 200}
-        if since:
-            body["filter"] = {"column": since[0], "op": "gte", "value": since[1]}
-        out, restarts = [], 0
+        wanted = [{"column": since[0], "op": "gte", "value": since[1]}] if since else []
+        if wanted:
+            body["filter"] = wanted[0]
+        out, resumes = {}, 0
         while True:
             try:
                 page = self._send("POST", "/v1/rows/query", json=body).json()
             except httpx.HTTPStatusError as error:
-                # The table's definition changed while paging: read it again from the start.
-                if error.response.status_code != 409 or restarts == 3:
+                # The catalog changed, which cancels the cursor. Pages come in id order: go on
+                # from the last row.
+                if error.response.status_code != 409 or resumes == 20:
                     raise
-                restarts, out = restarts + 1, []
+                resumes += 1
                 body.pop("cursor", None)
+                if out:
+                    last = {"column": "id", "op": "gte", "value": next(reversed(out))}
+                    body["filter"] = {"and": [*wanted, last]}
                 time.sleep(1)
                 continue
-            out += page["rows"]
+            out |= {r["id"]: r for r in page["rows"]}
             if not page.get("next_cursor"):
-                return out
+                return list(out.values())
             body["cursor"] = page["next_cursor"]
 
     def upsert(self, table: str, rows: list[dict], size: int = 100) -> None:
