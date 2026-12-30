@@ -137,9 +137,9 @@ def run(hub: Hub, prefix: str, days: int | None = 21, today: date | None = None)
     first = "" if days is None else whole_days(usage, sessions, zone)
     new_devices = link_devices(hub, usage, sessions)
 
-    stored = {
-        r["id"]: r for r in hub.rows(USAGE, [*USAGE_COLUMNS, "deleted_at"], ("date", first or ""))
-    }
+    # Without a filter the hub walks the ids; with one it sorts every match again for each page.
+    since = ("date", first) if first else None
+    stored = {r["id"]: r for r in hub.rows(USAGE, [*USAGE_COLUMNS, "deleted_at"], since)}
     # A no-hour row holds what the hourly files lacked; once they catch up it would count twice.
     covered = {(r["device_id"], r["date"]) for r in usage.values() if r["source"] == "screen_time"}
     now = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -164,7 +164,11 @@ def run(hub: Hub, prefix: str, days: int | None = 21, today: date | None = None)
     old = {
         r["id"]: r
         for r in (
-            hub.rows(SESSIONS, [*SESSION_COLUMNS, "deleted_at"], ("started_at", start))
+            hub.rows(
+                SESSIONS,
+                [*SESSION_COLUMNS, "deleted_at"],
+                None if days is None else ("started_at", start),
+            )
             if start
             else []
         )
