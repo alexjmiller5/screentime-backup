@@ -28,3 +28,16 @@ def test_any_other_rejection_fails():
     )
     with pytest.raises(RuntimeError):
         Hub("https://hub.test", "t", answer).upsert("things", [{"id": "1"}])
+
+
+def test_a_read_starts_again_when_the_table_changes():
+    answers = iter(
+        [
+            httpx.Response(200, json={"rows": [{"id": "1"}], "next_cursor": "c"}),
+            httpx.Response(409, json={"error": "query_changed"}),
+            httpx.Response(200, json={"rows": [{"id": "1"}], "next_cursor": "d"}),
+            httpx.Response(200, json={"rows": [{"id": "2"}], "next_cursor": None}),
+        ]
+    )
+    hub = Hub("https://hub.test", "t", httpx.MockTransport(lambda _: next(answers)))
+    assert hub.rows("things", ["id"]) == [{"id": "1"}, {"id": "2"}]

@@ -45,9 +45,18 @@ class Hub:
         body = {"table": table, "columns": columns, "limit": 200}
         if since:
             body["filter"] = {"column": since[0], "op": "gte", "value": since[1]}
-        out = []
+        out, restarts = [], 0
         while True:
-            page = self._send("POST", "/v1/rows/query", json=body).json()
+            try:
+                page = self._send("POST", "/v1/rows/query", json=body).json()
+            except httpx.HTTPStatusError as error:
+                # The table's definition changed while paging: read it again from the start.
+                if error.response.status_code != 409 or restarts == 3:
+                    raise
+                restarts, out = restarts + 1, []
+                body.pop("cursor", None)
+                time.sleep(1)
+                continue
             out += page["rows"]
             if not page.get("next_cursor"):
                 return out
