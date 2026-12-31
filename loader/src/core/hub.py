@@ -73,7 +73,7 @@ class Hub:
             body["cursor"] = page["next_cursor"]
 
     def upsert(self, table: str, rows: list[dict], size: int = 100) -> None:
-        todo = list(rows)
+        todo, start = list(rows), time.monotonic()
         while todo:
             now = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
             batch = [{**r, "updated_at": now} for r in todo[:size]]
@@ -86,3 +86,6 @@ class Hub:
             todo = [r for r in todo[:size] if r["id"] in late] + todo[size:]
             if late:
                 size //= 2
+        if rows:
+            took = time.monotonic() - start
+            print(f"{table}: wrote {len(rows)} rows in {took:.0f} s, {size} at a time", flush=True)
